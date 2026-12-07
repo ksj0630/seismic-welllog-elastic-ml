@@ -27,7 +27,7 @@ Run in this order.
 
 ### Training (`training/`)
 
-File names follow `<model>_<target>.py`.
+File names follow `<model>_<target>.py`. Each script is run on its own (`python gbt_density.py`). Paths and training settings (epochs, batch size, learning rate) are listed in section 1 at the top of each script.
 
 | Model | Density | P-wave velocity | S-wave velocity |
 | :--- | :--- | :--- | :--- |

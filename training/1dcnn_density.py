@@ -1,182 +1,161 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+File    : 1dcnn_density.py
+Purpose : Train a 1D-CNN model that predicts density and apply it to the test well.
+Input   : x_train_file, x_apply_file (npy; shape = (n_sample, n_depth, n_channel))
+          y_train_file, y_apply_file (npy; shape = (n_sample, n_depth); the value at the window centre is the target)
+          well_file (text; column 0 = depth of the test well)
+Output  : model_dir/model_*.hdf5, best_model.hdf5, model_log.csv
+          result_dir/*.txt (true and predicted values), result_dir/*.png (QC figures)
+Process : 1) load data  2) train  3) predict  4) save values and figures
+Folders : data folders, ../06.model_save_folder and ../05.result sit next to the code folder;
+          change the paths in section 1 to your own folders.
+"""
 import os
-import glob
 import re
+import glob
 import time
-import datetime
 import numpy as np
 import matplotlib.pyplot as plt
 import tensorflow as tf
-from tensorflow.keras import layers, models
-from tensorflow.keras.layers import Conv1D, MaxPooling1D, BatchNormalization, Dropout, Dense, Flatten
+from tensorflow.keras import layers
 from tensorflow.keras.callbacks import CSVLogger, ModelCheckpoint
 from sklearn.model_selection import train_test_split
 
+# ============================================================
+# 1) Settings
+# ============================================================
+model_dir = "../06.model_save_folder/114.code"
+result_dir = "../05.result/114.code"
+x_train_file = "../17.1DCNN_train_data_for_density/x_train_rhob.npy"
+y_train_file = "../17.1DCNN_train_data_for_density/y_train_rhob.npy"
+x_apply_file = "../17.1DCNN_train_data_for_density/x_test_rhob.npy"
+y_apply_file = "../17.1DCNN_train_data_for_density/y_test_rhob.npy"
+well_file = "../01.GBT_whole_data/12.new_process_4_GBT_whole.txt"
 
-# -----------------------------
-# Paths
-# -----------------------------
-SAVE_DIR   = "../06.model_save_folder/114.code/"
-OUTPUT_DIR = "../05.result/114.code/"
-os.makedirs(SAVE_DIR, exist_ok=True)
-os.makedirs(OUTPUT_DIR, exist_ok=True)
-
-gbt = np.loadtxt("../01.GBT_whole_data/12.new_process_4_GBT_whole.txt")
-tvd3  = gbt[:, 0]
-truee = gbt[:, 5]
-
-
-# -----------------------------
-# Utils
-# -----------------------------
-def find_last_checkpoint(save_dir: str) -> int:
-    files = glob.glob(os.path.join(save_dir, "model_*.hdf5"))
-    if not files:
-        return 0
-    epochs = []
-    for f in files:
-        m = re.findall(r".*model_(\d+)\.hdf5$", f)
-        if m:
-            epochs.append(int(m[0]))
-    return max(epochs) if epochs else 0
+epochs = 1000
+batch_size = 128
+learning_rate = 1e-4
+kernel_size = 7
+split_shuffle = True
 
 
-class DataReader:
-    def __init__(self, data_file, apply_file):
-        X = np.load(data_file[0])
-        y = np.load(data_file[1])
-        nvert = X.shape[1]
-        half  = nvert // 2
-
-        X = X.reshape(X.shape[0], X.shape[1], X.shape[2])
-        y = y[:, half]
-        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(
-            X, y, test_size=0.1, random_state=42, shuffle=True
-        )
-
-        X2 = np.load(apply_file[0])
-        y2 = np.load(apply_file[1])
-        X2 = X2.reshape(X2.shape[0], X2.shape[1], X2.shape[2])
-        self.X_apply = X2
-        self.y_apply = y2[:, half]
+def format_hms(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
 
 
-# -----------------------------
-# Model
-# -----------------------------
-def build_cnn1d(n1: int, n_ch: int) -> tf.keras.Model:
-    inputs = layers.Input(shape=(n1, n_ch))
+def find_last_checkpoint(model_dir):
+    # training resumes from the last saved epoch when checkpoints already exist
+    last_epoch = 0
+    for checkpoint_file in glob.glob(os.path.join(model_dir, "model_*.hdf5")):
+        match = re.findall(r".*model_(\d+)\.hdf5$", checkpoint_file)
+        if match:
+            last_epoch = max(last_epoch, int(match[0]))
+    return last_epoch
 
-    x = Conv1D(64, 7, padding="same")(inputs)
-    x = BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = Conv1D(64, 7, padding="same")(x)
-    x = BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = Dropout(0.3)(x)
-    x = MaxPooling1D(2, 2)(x)
 
-    x = Conv1D(128, 7, padding="same")(x)
-    x = BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = Conv1D(128, 7, padding="same")(x)
-    x = BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = Dropout(0.3)(x)
-    x = MaxPooling1D(2, 2)(x)
+def conv_block(x, n_filter):
+    for _ in range(2):
+        x = layers.Conv1D(n_filter, kernel_size, padding="same")(x)
+        x = layers.BatchNormalization()(x)
+        x = layers.LeakyReLU()(x)
+    return layers.Dropout(0.3)(x)
 
-    x = Conv1D(256, 7, padding="same")(x)
-    x = BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = Conv1D(256, 7, padding="same")(x)
-    x = BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = Dropout(0.3)(x)
 
-    x = Flatten()(x)
-    x = Dense(128, activation="leaky_relu")(x)
-    x = Dense(64,  activation="leaky_relu")(x)
-    x = Dense(32,  activation="leaky_relu")(x)
-    x = Dense(16,  activation="leaky_relu")(x)
-    outputs = Dense(1, activation="leaky_relu")(x)
-
-    model = models.Model(inputs=inputs, outputs=outputs)
-    model.compile(loss="mae", optimizer=tf.keras.optimizers.Adam(learning_rate=1e-4), metrics=["accuracy"])
+def build_model(n_depth, n_channel):
+    inputs = layers.Input(shape=(n_depth, n_channel))
+    x = conv_block(inputs, 64)
+    x = layers.MaxPooling1D(pool_size=2)(x)
+    x = conv_block(x, 128)
+    x = layers.MaxPooling1D(pool_size=2)(x)
+    x = conv_block(x, 256)
+    x = layers.Flatten()(x)
+    x = layers.Dense(128, activation="leaky_relu")(x)
+    x = layers.Dense(64, activation="leaky_relu")(x)
+    x = layers.Dense(32, activation="leaky_relu")(x)
+    x = layers.Dense(16, activation="leaky_relu")(x)
+    outputs = layers.Dense(1, activation="leaky_relu")(x)
+    model = tf.keras.Model(inputs=inputs, outputs=outputs)
+    model.compile(loss="mae", optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate))
     return model
 
 
-# -----------------------------
-# Train + Predict
-# -----------------------------
-def main(n_ch=3, epochs=1000, batch_size=128, structure="CNN1D"):
-    data_file  = ["../17.1DCNN_train_data_for_density/x_train_rhob.npy",
-                  "../17.1DCNN_train_data_for_density/y_train_rhob.npy"]
-    apply_file = ["../17.1DCNN_train_data_for_density/x_test_rhob.npy",
-                  "../17.1DCNN_train_data_for_density/y_test_rhob.npy"]
+start_time = time.time()
+os.makedirs(model_dir, exist_ok=True)
+os.makedirs(result_dir, exist_ok=True)
 
-    data = DataReader(data_file=data_file, apply_file=apply_file)
+# ============================================================
+# 2) Load data
+# ============================================================
+# 10 % of the training samples are held out as test samples; the apply data are the test well
+x_all = np.load(x_train_file)
+y_all = np.load(y_train_file)
+centre_index = x_all.shape[1] // 2
+x_train, x_test, y_train, y_test = train_test_split(x_all, y_all[:, centre_index], test_size=0.1, random_state=42, shuffle=split_shuffle)
+x_apply = np.load(x_apply_file)
+y_apply = np.load(y_apply_file)[:, centre_index]
+depth_km = np.loadtxt(well_file)[:, 0]
+print(f"[CHECK] x_train shape = {x_train.shape} (n_sample, n_depth, n_channel), y_train shape = {y_train.shape}")
+print(f"[CHECK] x_test shape = {x_test.shape}, x_apply shape = {x_apply.shape}")
 
-    if structure == "CNN1D":
-        model = build_cnn1d(data.X_train.shape[1], n_ch)
+# ============================================================
+# 3) Train
+# ============================================================
+model = build_model(x_train.shape[1], x_train.shape[2])
+model.summary()
+last_epoch = min(find_last_checkpoint(model_dir), epochs)
+if last_epoch > 0:
+    print(f"[INFO] resume from epoch {last_epoch:03d}")
+    model = tf.keras.models.load_model(os.path.join(model_dir, f"model_{last_epoch:03d}.hdf5"), compile=False)
+    model.compile(loss="mae", optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate))
 
-    initial_epoch = find_last_checkpoint(SAVE_DIR)
-    if initial_epoch > epochs:
-        initial_epoch = epochs
-    if initial_epoch > 0:
-        print(f"Resuming from epoch {initial_epoch:03d}")
-        model = models.load_model(os.path.join(SAVE_DIR, f"model_{initial_epoch:03d}.hdf5"), compile=False)
-        model.compile(loss="mae", optimizer=tf.keras.optimizers.Adam(learning_rate=1e-4), metrics=["accuracy"])
+save_every_epoch = ModelCheckpoint(os.path.join(model_dir, "model_{epoch:03d}.hdf5"), verbose=1, save_weights_only=False, save_freq="epoch")
+save_best = ModelCheckpoint(os.path.join(model_dir, "best_model.hdf5"), verbose=0, monitor="val_loss", save_best_only=True, mode="min", save_weights_only=False)
+csv_logger = CSVLogger(os.path.join(model_dir, "model_log.csv"), append=True, separator=",")
 
-    cb_each = ModelCheckpoint(os.path.join(SAVE_DIR, "model_{epoch:03d}.hdf5"), verbose=1, save_weights_only=False, save_freq="epoch")
-    cb_best = ModelCheckpoint(os.path.join(SAVE_DIR, "best_model.hdf5"), verbose=0, monitor="val_loss", save_best_only=True, mode="min")
-    cb_csv  = CSVLogger(os.path.join(SAVE_DIR, "model_log.csv"), append=True, separator=",")
+train_start_time = time.time()
+model.fit(x_train, y_train, epochs=epochs, initial_epoch=last_epoch, batch_size=batch_size, validation_split=0.1, callbacks=[save_every_epoch, save_best, csv_logger])
+condition_time = time.time() - train_start_time
+print(f"[INFO] training condition_time = {format_hms(condition_time)}")
 
-    model.fit(
-        data.X_train, data.y_train,
-        epochs=epochs, initial_epoch=initial_epoch,
-        batch_size=batch_size, validation_split=0.1,
-        callbacks=[cb_each, cb_best, cb_csv],
-        shuffle=True, verbose=1,
-    )
+# ============================================================
+# 4) Predict
+# ============================================================
+pred_test = model.predict(x_test)
+pred_apply = model.predict(x_apply)
 
-    y_pred  = model.predict(data.X_test)
-    y_pred2 = model.predict(data.X_apply)
+# ============================================================
+# 5) Save values and figures
+# ============================================================
+window_depth_km = x_apply[:, centre_index, 0]
+np.savetxt(os.path.join(result_dir, "20.merge_true.txt"), y_test)
+np.savetxt(os.path.join(result_dir, "21.merge_pred.txt"), pred_test)
+np.savetxt(os.path.join(result_dir, "22.F4_true.txt"), y_apply)
+np.savetxt(os.path.join(result_dir, "23.F4_pred.txt"), pred_apply)
+np.savetxt(os.path.join(result_dir, "114.pred_dtc.txt"), np.column_stack([window_depth_km, y_apply, pred_apply.squeeze()]), delimiter=" ")
 
-    np.savetxt(os.path.join(OUTPUT_DIR, "20.merge_true.txt"), data.y_test)
-    np.savetxt(os.path.join(OUTPUT_DIR, "21.merge_pred.txt"), y_pred)
+plt.figure(figsize=(20, 2))
+plt.plot(y_test, label="True", linewidth=1.0, color="black")
+plt.plot(pred_test, label="Pred", linewidth=1.0, color="red")
+plt.legend()
+plt.grid(linestyle=":")
+plt.savefig(os.path.join(result_dir, "114.merge_pred.png"))
+plt.close()
 
-    plt.figure(figsize=(20, 2))
-    plt.plot(data.y_test, label="True", linewidth=1.0, color="black")
-    plt.plot(y_pred,      label="Pred", linewidth=1.0, color="red")
-    plt.legend(); plt.grid(linestyle=":")
-    plt.savefig(os.path.join(OUTPUT_DIR, "114.merge_pred.png")); plt.close()
-
-    np.savetxt(os.path.join(OUTPUT_DIR, "22.F4_true.txt"), data.y_apply)
-    np.savetxt(os.path.join(OUTPUT_DIR, "23.F4_pred.txt"), y_pred2)
-
-    plt.figure(figsize=(20, 2))
-    plt.plot(tvd3[20:-20], data.y_apply, label="True", linewidth=1.0, color="black")
-    plt.plot(tvd3[20:-20], y_pred2,      label="Pred", linewidth=1.0, color="red")
-    plt.legend(); plt.xlim(tvd3[20], tvd3[-20]); plt.ylim([2.05, 2.85])
-    plt.xlabel("Depth (km)"); plt.ylabel("Density (g/cm3)"); plt.grid(linestyle=":")
-    plt.savefig(os.path.join(OUTPUT_DIR, "114.pred.png")); plt.close()
-
-    half  = data.X_apply.shape[1] // 2
-    depth = data.X_apply[:, half, 0]
-    pred_pack = np.column_stack([depth, data.y_apply, y_pred2.squeeze()])
-    np.savetxt(os.path.join(OUTPUT_DIR, "114.pred_dtc.txt"), pred_pack, delimiter=" ")
-
-
-if __name__ == "__main__":
-    import argparse
-    parser = argparse.ArgumentParser(description="1D CNN for Density (RHOB)")
-    parser.add_argument("-input_channels", type=int, default=3)
-    parser.add_argument("-epochs", type=int, default=1000)
-    parser.add_argument("-batch_size", type=int, default=128)
-    parser.add_argument("-model", type=str, default="CNN1D")
-    parser.add_argument("-structure", type=str, default="CNN1D")
-    args = parser.parse_args()
-
-    t0 = time.time()
-    main(args.input_channels, args.epochs, args.batch_size, args.structure)
-    dt = str(datetime.timedelta(seconds=time.time() - t0)).split(".")[0]
-    print("Elapsed:", dt)
+plt.figure(figsize=(20, 2))
+# the density windows start 20 samples below the top of the test well and end 20 samples above its base
+plt.plot(depth_km[20:-20], y_apply, label="True", linewidth=1.0, color="black")
+plt.plot(depth_km[20:-20], pred_apply, label="Pred", linewidth=1.0, color="red")
+plt.legend()
+plt.xlim(depth_km[20], depth_km[-20])
+plt.ylim([2.05, 2.85])
+plt.xlabel("Depth (km)")
+plt.ylabel("Density (g/cm3)")
+plt.grid(linestyle=":")
+plt.savefig(os.path.join(result_dir, "114.pred.png"))
+plt.close()
+print(f"[SAVE] {result_dir}")
+total_time = time.time() - start_time
+print(f"[DONE] total_time = {format_hms(total_time)}")

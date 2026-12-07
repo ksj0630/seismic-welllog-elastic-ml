@@ -1,3 +1,13 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+File    : 04_well_md_vd_interp.py
+Purpose : Interpolate the well-log values onto the measured depths of the extracted seismic samples.
+Input   : ../01.well_data/09.new_process_F4_mvavg.txt (text; column 0 = measured depth in km, columns 1-3 = well-log values)
+          ../01.well_data/05.extract_veltrace_4.txt (text; column 0 = measured depth in m, column 1 = value along the well path)
+Output  : ../01.well_data/10.new_process_4_MD_VD_intpl.txt (text; columns = measured depth, value along the well path, three well-log values)
+Process : 1) convert the well-log depth to m and subtract the 55 m reference level  2) linear interpolation in measured depth
+"""
 import numpy as np
 from tqdm import tqdm
 from pathlib import Path

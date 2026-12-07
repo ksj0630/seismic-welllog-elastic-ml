@@ -1,227 +1,191 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+File    : 1dcnn_gp_s-wave_velocity.py
+Purpose : Train a 1D-CNN model and a Gaussian process (GP) on its features that predicts S-wave velocity and apply it to the test well.
+Input   : x_train_file, x_apply_file (npy; shape = (n_sample, n_depth, n_channel))
+          y_train_file, y_apply_file (npy; shape = (n_sample, n_depth); the value at the window centre is the target)
+Output  : model_dir/model_*.hdf5, best_model.hdf5, model_log.csv, gaussian_process_model.pkl
+          result_dir/*.txt (true values, predicted values, standard deviations), result_dir/*.png (QC figures)
+Process : 1) load data  2) train the 1D-CNN  3) fit the GP on CNN features  4) predict  5) save values and figures
+Folders : data folders, ../06.model_save_folder and ../05.result sit next to the code folder;
+          change the paths in section 1 to your own folders.
+"""
+import os
 import re
 import glob
 import time
-import datetime
-from pathlib import Path
-
 import joblib
 import numpy as np
 import matplotlib.pyplot as plt
 import tensorflow as tf
-from tensorflow.keras import Model
-from tensorflow.keras import layers, models
+from tensorflow.keras import layers
 from tensorflow.keras.callbacks import CSVLogger, ModelCheckpoint
 from sklearn.model_selection import train_test_split
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, ConstantKernel as C
 
+# ============================================================
+# 1) Settings
+# ============================================================
+model_dir = "../06.model_save_folder/58.code"
+result_dir = "../05.result/58.code"
+x_train_file = "../30.1DCNN_GP_train_data_for_dts/x_train_dts.npy"
+y_train_file = "../30.1DCNN_GP_train_data_for_dts/y_train_dts.npy"
+x_apply_file = "../30.1DCNN_GP_train_data_for_dts/x_test_dts.npy"
+y_apply_file = "../30.1DCNN_GP_train_data_for_dts/y_test_dts.npy"
 
-# -----------------------------
-# Paths & Config
-# -----------------------------
-SAVE_DIR   = Path("../06.model_save_folder/58.code/")
-OUTPUT_DIR = Path("../05.result/58.code/")
-SAVE_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-TRAIN_X_PATH = Path("../30.1DCNN_GP_train_data_for_dts/x_train_dts.npy")
-TRAIN_Y_PATH = Path("../30.1DCNN_GP_train_data_for_dts/y_train_dts.npy")
-APPLY_X_PATH = Path("../30.1DCNN_GP_train_data_for_dts/x_test_dts.npy")
-APPLY_Y_PATH = Path("../30.1DCNN_GP_train_data_for_dts/y_test_dts.npy")
-
-EPOCHS      = 150
-BATCH_SIZE  = 128
-LR          = 1e-4
-GP_ALPHA    = 2e-1
-GP_RESTARTS = 20
-N_CH        = 3
+epochs = 50  # epoch of the selected model
+batch_size = 128
+learning_rate = 1e-4
+kernel_size = 3
+split_shuffle = False
+gp_restarts = 20
+gp_alpha = 2e-1
+feature_layer_index = -6  # output of Flatten
 
 
-# -----------------------------
-# Utils
-# -----------------------------
-def find_last_checkpoint(save_dir: Path) -> int:
-    files = glob.glob(str(save_dir / "model_*.hdf5"))
-    if not files:
-        return 0
-    epochs = []
-    for f in files:
-        m = re.findall(r".*model_(\d+)\.hdf5$", f)
-        if m:
-            epochs.append(int(m[0]))
-    return max(epochs) if epochs else 0
+def format_hms(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
 
 
-def load_arrays(x_path: Path, y_path: Path):
-    X = np.load(x_path)
-    y = np.load(y_path)
-    nvert = X.shape[1]
-    half = nvert // 2
-    X = X.reshape(X.shape[0], X.shape[1], X.shape[2])
-    y = y[:, half]
-    return X, y
+def find_last_checkpoint(model_dir):
+    # training resumes from the last saved epoch when checkpoints already exist
+    last_epoch = 0
+    for checkpoint_file in glob.glob(os.path.join(model_dir, "model_*.hdf5")):
+        match = re.findall(r".*model_(\d+)\.hdf5$", checkpoint_file)
+        if match:
+            last_epoch = max(last_epoch, int(match[0]))
+    return last_epoch
 
 
-class DataBundle:
-    def __init__(self):
-        X_all, y_all = load_arrays(TRAIN_X_PATH, TRAIN_Y_PATH)
-        self.X_train, self.X_test, self.y_train, self.y_test = train_test_split(
-            X_all, y_all, test_size=0.1, random_state=42, shuffle=False
-        )
-        self.X_apply, self.y_apply = load_arrays(APPLY_X_PATH, APPLY_Y_PATH)
+def conv_block(x, n_filter):
+    for _ in range(2):
+        x = layers.Conv1D(n_filter, kernel_size, padding="same")(x)
+        x = layers.BatchNormalization()(x)
+        x = layers.LeakyReLU()(x)
+    return layers.Dropout(0.3)(x)
 
 
-# -----------------------------
-# Model
-# -----------------------------
-def build_cnn1d(n1: int, n_ch: int) -> tf.keras.Model:
-    inputs = layers.Input(shape=(n1, n_ch))
-
-    x = layers.Conv1D(64, 3, padding="same")(inputs)
-    x = layers.BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = layers.Conv1D(64, 3, padding="same")(x)
-    x = layers.BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = layers.Dropout(0.3)(x)
-    x = layers.MaxPooling1D(2)(x)
-
-    x = layers.Conv1D(128, 3, padding="same")(x)
-    x = layers.BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = layers.Conv1D(128, 3, padding="same")(x)
-    x = layers.BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = layers.Dropout(0.3)(x)
-    x = layers.MaxPooling1D(2)(x)
-
-    x = layers.Conv1D(256, 3, padding="same")(x)
-    x = layers.BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = layers.Conv1D(256, 3, padding="same")(x)
-    x = layers.BatchNormalization()(x)
-    x = tf.keras.layers.LeakyReLU()(x)
-    x = layers.Dropout(0.3)(x)
-
+def build_model(n_depth, n_channel):
+    inputs = layers.Input(shape=(n_depth, n_channel))
+    x = conv_block(inputs, 64)
+    x = layers.MaxPooling1D(pool_size=2)(x)
+    x = conv_block(x, 128)
+    x = layers.MaxPooling1D(pool_size=2)(x)
+    x = conv_block(x, 256)
     x = layers.Flatten()(x)
     x = layers.Dense(128, activation="leaky_relu")(x)
-    x = layers.Dense(64,  activation="leaky_relu")(x)
-    x = layers.Dense(32,  activation="leaky_relu")(x)
-    x = layers.Dense(16,  activation="leaky_relu")(x)
-    outputs = layers.Dense(1, activation="linear")(x)
-
-    model = models.Model(inputs=inputs, outputs=outputs)
-    model.compile(loss="mae", optimizer=tf.keras.optimizers.Adam(learning_rate=LR), metrics=["accuracy"])
+    x = layers.Dense(64, activation="leaky_relu")(x)
+    x = layers.Dense(32, activation="leaky_relu")(x)
+    x = layers.Dense(16, activation="leaky_relu")(x)
+    outputs = layers.Dense(1, activation="leaky_relu")(x)
+    model = tf.keras.Model(inputs=inputs, outputs=outputs)
+    model.compile(loss="mae", optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate))
     return model
 
 
-# -----------------------------
-# Plot helpers
-# -----------------------------
-def plot_merge(y_true, y_pred, y_std, out_png: Path, ylabel: str):
-    plt.figure(figsize=(20, 2))
-    plt.plot(y_true, label="True", linewidth=1.0, color="black")
-    plt.plot(y_pred, label="Pred", linewidth=1.0, color="red")
-    if y_std is not None:
-        x = np.arange(len(y_pred))
-        plt.fill_between(x, y_pred - 2 * y_std, y_pred + 2 * y_std, color="gray", alpha=0.2, label="Uncertainty")
-    plt.legend()
-    plt.xlabel("Index")
-    plt.ylabel(ylabel)
-    plt.grid(linestyle=":")
-    plt.savefig(out_png, bbox_inches="tight")
-    plt.close()
+start_time = time.time()
+os.makedirs(model_dir, exist_ok=True)
+os.makedirs(result_dir, exist_ok=True)
 
+# ============================================================
+# 2) Load data
+# ============================================================
+# 10 % of the training samples are held out as test samples; the apply data are the test well
+x_all = np.load(x_train_file)
+y_all = np.load(y_train_file)
+centre_index = x_all.shape[1] // 2
+x_train, x_test, y_train, y_test = train_test_split(x_all, y_all[:, centre_index], test_size=0.1, random_state=42, shuffle=split_shuffle)
+x_apply = np.load(x_apply_file)
+y_apply = np.load(y_apply_file)[:, centre_index]
+print(f"[CHECK] x_train shape = {x_train.shape} (n_sample, n_depth, n_channel), y_train shape = {y_train.shape}")
+print(f"[CHECK] x_test shape = {x_test.shape}, x_apply shape = {x_apply.shape}")
 
-def plot_profile(depth, y_true, y_pred, y_std, out_png: Path, ylabel: str, ylim=None, crop=8):
-    plt.figure(figsize=(20, 2))
-    if crop and crop > 0:
-        depth = depth[:-crop]
-        y_true = y_true[:-crop]
-        y_pred = y_pred[:-crop]
-        y_std  = y_std[:-crop]
-    plt.plot(depth, y_true, label="True", linewidth=1.0, color="black")
-    plt.plot(depth, y_pred, label="Pred", linewidth=1.0, color="red")
-    if y_std is not None:
-        plt.fill_between(depth, y_pred - 2 * y_std, y_pred + 2 * y_std, color="gray", alpha=0.2, label="Uncertainty")
-    plt.legend()
-    plt.xlim(depth[0], depth[-1])
-    if ylim is not None:
-        plt.ylim(ylim)
-    plt.xlabel("Depth (km)")
-    plt.ylabel(ylabel)
-    plt.grid(linestyle=":")
-    plt.savefig(out_png, bbox_inches="tight")
-    plt.close()
+# ============================================================
+# 3) Train
+# ============================================================
+model = build_model(x_train.shape[1], x_train.shape[2])
+model.summary()
+last_epoch = min(find_last_checkpoint(model_dir), epochs)
+if last_epoch > 0:
+    print(f"[INFO] resume from epoch {last_epoch:03d}")
+    model = tf.keras.models.load_model(os.path.join(model_dir, f"model_{last_epoch:03d}.hdf5"), compile=False)
+    model.compile(loss="mae", optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate))
 
+save_every_epoch = ModelCheckpoint(os.path.join(model_dir, "model_{epoch:03d}.hdf5"), verbose=1, save_weights_only=False, save_freq="epoch")
+save_best = ModelCheckpoint(os.path.join(model_dir, "best_model.hdf5"), verbose=0, monitor="val_loss", save_best_only=True, mode="min", save_weights_only=False)
+csv_logger = CSVLogger(os.path.join(model_dir, "model_log.csv"), append=True, separator=",")
 
-# -----------------------------
-# Train + GP + Predict
-# -----------------------------
-def main(n_ch=N_CH, epochs=EPOCHS, batch_size=BATCH_SIZE, gpiter=GP_RESTARTS):
-    data = DataBundle()
+train_start_time = time.time()
+model.fit(x_train, y_train, epochs=epochs, initial_epoch=last_epoch, batch_size=batch_size, validation_split=0.1, callbacks=[save_every_epoch, save_best, csv_logger])
+condition_time = time.time() - train_start_time
+print(f"[INFO] training condition_time = {format_hms(condition_time)}")
 
-    model = build_cnn1d(data.X_train.shape[1], n_ch)
+# ============================================================
+# 4) Gaussian process on CNN features
+# ============================================================
+# the GP takes the flattened convolution features as its input and gives the prediction with its standard deviation
+feature_extractor = tf.keras.Model(inputs=model.input, outputs=model.layers[feature_layer_index].output)
+feature_train = feature_extractor.predict(x_train)
+feature_test = feature_extractor.predict(x_test)
+feature_apply = feature_extractor.predict(x_apply)
+print(f"[CHECK] feature_train shape = {feature_train.shape}")
 
-    initial_epoch = find_last_checkpoint(SAVE_DIR)
-    if initial_epoch > epochs:
-        initial_epoch = epochs
-    if initial_epoch > 0:
-        print(f"Resuming from epoch {initial_epoch:03d}")
-        model = models.load_model(SAVE_DIR / f"model_{initial_epoch:03d}.hdf5", compile=False)
-        model.compile(loss="mae", optimizer=tf.keras.optimizers.Adam(learning_rate=LR), metrics=["accuracy"])
+gp_file = os.path.join(model_dir, "gaussian_process_model.pkl")
+if last_epoch == epochs and os.path.isfile(gp_file):
+    gp_model = joblib.load(gp_file)
+else:
+    kernel = C(1.0, (1e-3, 1e3)) * RBF(length_scale=1.0, length_scale_bounds=(1e-2, 1e2))
+    gp_model = GaussianProcessRegressor(kernel=kernel, n_restarts_optimizer=gp_restarts, alpha=gp_alpha)
+    gp_model.fit(feature_train, y_train)
+    joblib.dump(gp_model, gp_file)
+    print(f"[SAVE] {gp_file}")
 
-    cb_each = ModelCheckpoint(SAVE_DIR / "model_{epoch:03d}.hdf5", verbose=1, save_weights_only=False, save_freq="epoch")
-    cb_best = ModelCheckpoint(SAVE_DIR / "best_model.hdf5", verbose=0, monitor="val_loss", save_best_only=True, mode="min")
-    cb_csv  = CSVLogger(SAVE_DIR / "model_log.csv", append=True, separator=",")
+# ============================================================
+# 5) Predict
+# ============================================================
+pred_test, std_test = gp_model.predict(feature_test, return_std=True)
+pred_apply, std_apply = gp_model.predict(feature_apply, return_std=True)
 
-    model.fit(
-        data.X_train, data.y_train,
-        validation_split=0.1,
-        epochs=epochs,
-        initial_epoch=initial_epoch,
-        batch_size=batch_size,
-        shuffle=True,
-        callbacks=[cb_each, cb_best, cb_csv],
-        verbose=1,
-    )
+# ============================================================
+# 6) Save values and figures
+# ============================================================
+window_depth_km = x_apply[:, centre_index, 0]
+np.savetxt(os.path.join(result_dir, "20.merge_true.txt"), y_test)
+np.savetxt(os.path.join(result_dir, "21.merge_pred.txt"), pred_test)
+np.savetxt(os.path.join(result_dir, "211.merge_standard.txt"), std_test)
+np.savetxt(os.path.join(result_dir, "22.F4_true.txt"), y_apply)
+np.savetxt(os.path.join(result_dir, "23.F4_pred.txt"), pred_apply)
+np.savetxt(os.path.join(result_dir, "233.F4_standard.txt"), std_apply)
+np.savetxt(os.path.join(result_dir, "58.pred_dtc.txt"), np.column_stack([window_depth_km, y_apply, pred_apply]), delimiter=" ")
 
-    feat_extractor = Model(inputs=model.input, outputs=model.layers[-6].output)
-    feats_train = feat_extractor.predict(data.X_train)
-    feats_test  = feat_extractor.predict(data.X_test)
-    feats_apply = feat_extractor.predict(data.X_apply)
+# grey band = prediction +- 2 standard deviations of the GP
+plt.figure(figsize=(20, 2))
+plt.plot(y_test, label="True", linewidth=1.0, color="black")
+plt.plot(pred_test, label="Pred", linewidth=1.0, color="red")
+plt.fill_between(np.arange(len(pred_test)), pred_test - 2 * std_test, pred_test + 2 * std_test, color="gray", alpha=0.2, label="Uncertainty")
+plt.legend()
+plt.xlabel("Sample index")
+plt.ylabel("S-wave velocity (km/s)")
+plt.grid(linestyle=":")
+plt.savefig(os.path.join(result_dir, "58.merge_pred.png"), bbox_inches="tight")
+plt.close()
 
-    gp_path = SAVE_DIR / "gaussian_process_model.pkl"
-    if initial_epoch == epochs and gp_path.exists():
-        gp = joblib.load(gp_path)
-    else:
-        kernel = C(1.0, (1e-3, 1e3)) * RBF(length_scale=1.0, length_scale_bounds=(1e-2, 1e2))
-        gp = GaussianProcessRegressor(kernel=kernel, n_restarts_optimizer=gpiter, alpha=GP_ALPHA)
-        gp.fit(feats_train, data.y_train)
-        joblib.dump(gp, gp_path)
-
-    y_pred_te, y_std_te = gp.predict(feats_test,  return_std=True)
-    y_pred_ap, y_std_ap = gp.predict(feats_apply, return_std=True)
-
-    np.savetxt(OUTPUT_DIR / "20.merge_true.txt",      data.y_test)
-    np.savetxt(OUTPUT_DIR / "21.merge_pred.txt",      y_pred_te)
-    np.savetxt(OUTPUT_DIR / "211.merge_standard.txt", y_std_te)
-    plot_merge(data.y_test, y_pred_te, y_std_te, OUTPUT_DIR / "58.merge_pred.png", ylabel="S-wave velocity (km/s)")
-
-    half  = data.X_apply.shape[1] // 2
-    depth = data.X_apply[:, half, 0]
-    pack  = np.column_stack([depth, data.y_apply, y_pred_ap])
-    np.savetxt(OUTPUT_DIR / "58.pred_dtc.txt", pack, delimiter=" ")
-
-    np.savetxt(OUTPUT_DIR / "22.F4_true.txt",      data.y_apply)
-    np.savetxt(OUTPUT_DIR / "23.F4_pred.txt",      y_pred_ap)
-    np.savetxt(OUTPUT_DIR / "233.F4_standard.txt", y_std_ap)
-    plot_profile(depth, data.y_apply, y_pred_ap, y_std_ap, OUTPUT_DIR / "58.pred.png",
-                 ylabel="S-wave velocity (km/s)", ylim=(1.2, 2.9), crop=8)
-
-
-if __name__ == "__main__":
-    t0 = time.time()
-    main()
-    dt = str(datetime.timedelta(seconds=time.time() - t0)).split(".")[0]
-    print("Elapsed:", dt)
+plt.figure(figsize=(20, 2))
+# the last 8 samples of the S-wave log have missing values, so the figure leaves them out
+plt.plot(window_depth_km[:-8], y_apply[:-8], label="True", linewidth=1.0, color="black")
+plt.plot(window_depth_km[:-8], pred_apply[:-8], label="Pred", linewidth=1.0, color="red")
+plt.fill_between(window_depth_km[:-8], pred_apply[:-8] - 2 * std_apply[:-8], pred_apply[:-8] + 2 * std_apply[:-8], color="gray", alpha=0.2, label="Uncertainty")
+plt.legend()
+plt.xlim(window_depth_km[0], window_depth_km[-9])
+plt.ylim((1.2, 2.9))
+plt.xlabel("Depth (km)")
+plt.ylabel("S-wave velocity (km/s)")
+plt.grid(linestyle=":")
+plt.savefig(os.path.join(result_dir, "58.pred.png"), bbox_inches="tight")
+plt.close()
+print(f"[SAVE] {result_dir}")
+total_time = time.time() - start_time
+print(f"[DONE] total_time = {format_hms(total_time)}")

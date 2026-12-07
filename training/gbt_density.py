@@ -1,105 +1,114 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+File    : gbt_density.py
+Purpose : Train a gradient boosting tree (GBT) model that predicts density and apply it to the test well.
+Input   : train_file, apply_file (text; columns = depth, predicted P-wave velocity, seismic, density)
+Output  : model_dir/gbr_model.pkl
+          result_dir/*.txt (true and predicted values), result_dir/*.png (QC figures)
+Process : 1) load data  2) train  3) save and reload the model  4) predict  5) save values and figures
+Folders : data folders, ../06.model_save_folder and ../05.result sit next to the code folder;
+          change the paths in section 1 to your own folders.
+"""
 import os
 import time
-import datetime
+import joblib
 import numpy as np
 import matplotlib.pyplot as plt
-from pathlib import Path
 from sklearn.ensemble import GradientBoostingRegressor
-import joblib
 
-# -----------------------------
-# Paths
-# -----------------------------
-SAVE_DIR   = Path("../06.model_save_folder/131.code")
-OUTPUT_DIR = Path("../05.result/131.code")
-SAVE_DIR.mkdir(parents=True, exist_ok=True)
-OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+# ============================================================
+# 1) Settings
+# ============================================================
+model_dir = "../06.model_save_folder/131.code"
+result_dir = "../05.result/131.code"
+train_file = "../21.GBT_merge_data_from_20.folder/00.merge_data_1A_5_11T2_14_15A.txt"
+apply_file = "../20.GBT_train_data_for_density/02.4_for_density.txt"
+model_file = os.path.join(model_dir, "gbr_model.pkl")
 
-TRAIN_PATH = Path("../21.GBT_merge_data_from_20.folder/00.merge_data_1A_5_11T2_14_15A.txt")
-APPLY_PATH = Path("../20.GBT_train_data_for_density/02.4_for_density.txt")
-MODEL_PATH = SAVE_DIR / "gbr_model.pkl"
+n_estimators = 25000
+learning_rate = 1e-4
+max_depth = 25
+min_samples_split = 5
+min_samples_leaf = 7
+subsample = 0.8
+random_state = 42
 
-# -----------------------------
-# Load data
-# -----------------------------
-train = np.loadtxt(TRAIN_PATH)
-apply = np.loadtxt(APPLY_PATH)
 
-# features: TVD, predicted_DTC, seismic; target: density
-x_train = np.column_stack([train[:, 0], train[:, 1], train[:, 2]])
-y_train = train[:, 3]
+def format_hms(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600:02d}:{seconds % 3600 // 60:02d}:{seconds % 60:02d}"
 
-x_test  = np.column_stack([apply[:, 0], apply[:, 1], apply[:, 2]])
-y_test  = apply[:, 3]
-tvd2    = apply[:, 0]
 
-print("x_train/y_train:", x_train.shape, y_train.shape)
-print("x_test/y_test  :", x_test.shape,  y_test.shape)
+start_time = time.time()
+os.makedirs(model_dir, exist_ok=True)
+os.makedirs(result_dir, exist_ok=True)
 
-# -----------------------------
-# Train
-# -----------------------------
-t0 = time.time()
-gbr = GradientBoostingRegressor(
-    loss="absolute_error",
-    n_estimators=25_000,
-    learning_rate=1e-4,
-    max_depth=25,
-    min_samples_split=5,
-    min_samples_leaf=7,
-    subsample=0.8,
-    random_state=42,
-)
-gbr.fit(x_train, y_train)
-elapsed = str(datetime.timedelta(seconds=time.time() - t0)).split(".")[0]
-print(f"Training time: {elapsed}")
+# ============================================================
+# 2) Load data
+# ============================================================
+# columns: 0 = depth (TVD), 1 = predicted P-wave velocity, 2 = seismic, 3 = density
+train_data = np.loadtxt(train_file)
+apply_data = np.loadtxt(apply_file)
+x_train = train_data[:, [0, 1, 2]]
+y_train = train_data[:, 3]
+x_test = apply_data[:, [0, 1, 2]]
+y_test = apply_data[:, 3]
+depth_km = apply_data[:, 0]
+print(f"[CHECK] x_train shape = {x_train.shape}, y_train shape = {y_train.shape}")
+print(f"[CHECK] x_test shape = {x_test.shape}, y_test shape = {y_test.shape}")
 
-# -----------------------------
-# Save & reload
-# -----------------------------
-joblib.dump(gbr, MODEL_PATH)
-print(f"Saved model → {MODEL_PATH.resolve()}")
-gbr = joblib.load(MODEL_PATH)
+# ============================================================
+# 3) Train
+# ============================================================
+train_start_time = time.time()
+gbt_model = GradientBoostingRegressor(loss="absolute_error", n_estimators=n_estimators, learning_rate=learning_rate, max_depth=max_depth,
+                                      min_samples_split=min_samples_split, min_samples_leaf=min_samples_leaf, subsample=subsample, random_state=random_state)
+gbt_model.fit(x_train, y_train)
+condition_time = time.time() - train_start_time
+print(f"[INFO] training condition_time = {format_hms(condition_time)}")
 
-# -----------------------------
-# Predict
-# -----------------------------
-pred_train = gbr.predict(x_train)
-pred_test  = gbr.predict(x_test)
+# the model is reloaded so that the prediction uses exactly the saved file
+joblib.dump(gbt_model, model_file)
+print(f"[SAVE] {model_file}")
+gbt_model = joblib.load(model_file)
 
-# -----------------------------
-# Metrics
-# -----------------------------
-mse_train = np.mean((y_train - pred_train) ** 2)
-mse_test  = np.mean((y_test  - pred_test)  ** 2)
-print(f"MSE (train): {mse_train:.6f}")
-print(f"MSE (test) : {mse_test:.6f}")
+# ============================================================
+# 4) Predict
+# ============================================================
+pred_train = gbt_model.predict(x_train)
+pred_test = gbt_model.predict(x_test)
+print(f"[INFO] MSE (train) = {np.mean((y_train - pred_train) ** 2):.6f}")
+print(f"[INFO] MSE (test) = {np.mean((y_test - pred_test) ** 2):.6f}")
 
-# -----------------------------
-# Save artifacts
-# -----------------------------
-np.savetxt(OUTPUT_DIR / "20.merge_true.txt", y_train)
-np.savetxt(OUTPUT_DIR / "21.merge_pred.txt", pred_train)
+# ============================================================
+# 5) Save values and figures
+# ============================================================
+np.savetxt(os.path.join(result_dir, "20.merge_true.txt"), y_train)
+np.savetxt(os.path.join(result_dir, "21.merge_pred.txt"), pred_train)
+np.savetxt(os.path.join(result_dir, "22.F4_true.txt"), y_test)
+np.savetxt(os.path.join(result_dir, "23.F4_pred.txt"), pred_test)
 
 plt.figure(figsize=(20, 2))
 plt.plot(y_train, label="True", linewidth=1.0, color="black")
 plt.plot(pred_train, label="Pred", linewidth=1.0, color="red")
-plt.legend(); plt.grid(linestyle=":")
-plt.savefig(OUTPUT_DIR / "131.merge_code.png"); plt.close()
-
-np.savetxt(OUTPUT_DIR / "22.F4_true.txt", y_test)
-np.savetxt(OUTPUT_DIR / "23.F4_pred.txt", pred_test)
-
-plt.figure(figsize=(20, 2))
-mask = slice(20, -20)  # crop edges if needed
-plt.plot(tvd2[mask], y_test[mask],     label="True", linewidth=1.0, color="black")
-plt.plot(tvd2[mask], pred_test[mask],  label="Pred", linewidth=1.0, color="red")
 plt.legend()
-plt.xlim([tvd2[20], tvd2[-20]])
+plt.grid(linestyle=":")
+plt.savefig(os.path.join(result_dir, "131.merge_code.png"))
+plt.close()
+
+# the first and last 20 samples are left out of the figure only; the text files keep all samples
+plt.figure(figsize=(20, 2))
+plt.plot(depth_km[20:-20], y_test[20:-20], label="True", linewidth=1.0, color="black")
+plt.plot(depth_km[20:-20], pred_test[20:-20], label="Pred", linewidth=1.0, color="red")
+plt.legend()
+plt.xlim([depth_km[20], depth_km[-20]])
 plt.ylim([2.05, 2.85])
 plt.xlabel("Depth (km)")
-plt.ylabel("Density (g/cm³)")
+plt.ylabel("Density (g/cm3)")
 plt.grid(linestyle=":")
-plt.savefig(OUTPUT_DIR / "131.code_300.png"); plt.close()
-
-print("Done.")
+plt.savefig(os.path.join(result_dir, "131.code_300.png"))
+plt.close()
+print(f"[SAVE] {result_dir}")
+total_time = time.time() - start_time
+print(f"[DONE] total_time = {format_hms(total_time)}")

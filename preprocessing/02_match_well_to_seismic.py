@@ -1,3 +1,13 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+File    : 02_match_well_to_seismic.py
+Purpose : Find the seismic trace nearest to every depth point of the interpolated well trajectory.
+Input   : ../01.well_data/02.15_4_intpl.txt (text; columns = measured depth, vertical depth, northing, easting)
+          ../../01.seismic_velocity_equal_size/seis_coord.txt (text; columns 3, 4 = easting and northing of each trace in cm)
+Output  : ../01.well_data/03.15_4_match.txt (text; well columns + northing and easting of the nearest trace + distance in m)
+Process : 1) convert the well coordinates from m to cm  2) nearest trace by horizontal distance
+"""
 import numpy as np
 from tqdm import tqdm
 from pathlib import Path

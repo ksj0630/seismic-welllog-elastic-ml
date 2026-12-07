@@ -1,3 +1,15 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+File    : 03_extract_seismic_window.py
+Purpose : Extract the seismic data along the well path from the 3D seismic volume.
+Input   : ../../01.seismic_velocity_equal_size/coord_ST0202_PSDM_FULL_cdptwind_4500.bin (float32; 4500 samples per trace)
+          ../../01.seismic_velocity_equal_size/seis_coord.txt (text; trace coordinates)
+          ../01.well_data/03.15_4_match.txt (text; output of 02_match_well_to_seismic.py)
+Output  : ../01.well_data/04.extract_seismic_4.bin (float32; 11 traces around the well x 4500 samples)
+          ../01.well_data/04.extract_trace_4.txt (text; columns = measured depth, vertical depth, seismic amplitude)
+Process : 1) locate the matched trace for every depth point  2) take the sample at that depth from the trace and its 5 neighbours on each side
+"""
 import numpy as np
 from pathlib import Path
 

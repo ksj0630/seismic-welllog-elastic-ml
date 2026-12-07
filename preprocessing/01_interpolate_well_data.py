@@ -1,3 +1,12 @@
+#!/usr/bin/env python
+# coding: utf-8
+"""
+File    : 01_interpolate_well_data.py
+Purpose : Interpolate the trajectory of the test well (F-4) to a 1 m vertical-depth interval.
+Input   : ../01.well_data/01.15_4_drilling.txt (text; columns = measured depth, vertical depth, northing, easting)
+Output  : ../01.well_data/01.15_4_drilling_intpl.txt (same columns on the 1 m depth grid)
+Process : 1) subtract the 55 m reference level from both depths  2) sort by vertical depth  3) linear interpolation
+"""
 import numpy as np
 from pathlib import Path
 
@@ -26,4 +35,3 @@ output_path = input_path.with_name(input_path.stem + "_intpl.txt")
 np.savetxt(output_path, intpl, fmt="%.6f %.6f %.6f %.6f")
 
 print(f"Saved → {output_path.resolve()}")
-    
