@@ -144,7 +144,7 @@ def main(epochs=1000, batch_size=128):
     initial_epoch = find_last_checkpoint(save_dir)
     if initial_epoch > 0:
         print(f'Resuming from epoch {initial_epoch}')
-        model = load_model(os.path.join(save_dir, f'model_{initial_epoch:03d}.hdf5'), compile=True)
+        model = tf.keras.models.load_model(os.path.join(save_dir, f'model_{initial_epoch:03d}.hdf5'), compile=True)
 
     save_freq = ModelCheckpoint(os.path.join(save_dir, 'model_{epoch:03d}.hdf5'),
                                 verbose=1, save_weights_only=False, save_freq='epoch')
