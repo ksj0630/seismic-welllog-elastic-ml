@@ -12,7 +12,7 @@ seis = np.loadtxt(seis_path)
 nwell = well.shape[0]
 nseis = seis.shape[0]
 
-well[:, 0] *= 1000  # MD 단위 km → m
+well[:, 0] *= 1000  # convert measured depth from km to m
 nz = nseis
 
 intpl = np.zeros((nz, 5), dtype=float)
